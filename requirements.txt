@@ -1,0 +1,8 @@
+# Dependencias del servicio (van dentro de la imagen de Docker)
+fastapi==0.165.0
+uvicorn==0.55.0
+onnxruntime==1.32.0
+numpy==2.5.5
+pillow==13.0.0
+azure-storage-blob==12.31.1
+azure-identity==1.27.1

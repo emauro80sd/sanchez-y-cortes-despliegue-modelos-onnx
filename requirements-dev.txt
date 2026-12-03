@@ -1,0 +1,5 @@
+# Dependencias del pipeline: pruebas y scripts de publicación
+-r requirements.txt
+pytest==9.2.0
+httpx==0.29.0
+onnx==1.23.2

@@ -1,0 +1,22 @@
+# El modelo y los datos viven en el bucket, nunca en el repositorio
+*.onnx
+*.npz
+artefactos/
+
+# Salidas locales
+predicciones/
+reportes/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+
+# Sistema / editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

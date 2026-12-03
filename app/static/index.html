@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dígitos MNIST · ONNX</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23111827'/%3E%3Ctext x='16' y='23' font-size='19' text-anchor='middle' fill='white' font-family='monospace'%3E7%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/estilos.css">
+</head>
+<body>
+  <header class="encabezado">
+    <div class="encabezado__titulo">
+      <h1>Reconocimiento de dígitos</h1>
+      <p>Modelo ONNX (MNIST) desplegado automáticamente con GitHub Actions y Azure Container Apps</p>
+    </div>
+    <div class="encabezado__chips">
+      <span id="chip-entorno" class="chip chip--entorno" data-entorno="local">…</span>
+      <span class="chip">modelo <strong id="chip-modelo">…</strong></span>
+      <span class="chip chip--tenue">commit <code id="chip-commit">…</code></span>
+    </div>
+  </header>
+
+  <main class="rejilla">
+    <section class="tarjeta">
+      <h2>1 · Dibuje un dígito del 0 al 9</h2>
+      <div class="lienzo-marco">
+        <canvas id="lienzo" width="280" height="280" aria-label="Lienzo para dibujar un dígito"></canvas>
+        <p class="lienzo-ayuda" id="ayuda">Dibuje aquí con el mouse o con el dedo</p>
+      </div>
+      <div class="acciones">
+        <button id="btn-predecir" class="boton boton--primario" type="button">Predecir</button>
+        <button id="btn-borrar" class="boton" type="button">Borrar</button>
+        <label class="boton boton--enlace">
+          o subir una imagen
+          <input id="archivo" type="file" accept="image/png,image/jpeg" hidden>
+        </label>
+      </div>
+    </section>
+
+    <section class="tarjeta">
+      <h2>2 · Predicción del modelo</h2>
+      <div id="resultado" class="resultado resultado--vacio">
+        <div class="resultado__digito" id="digito">?</div>
+        <div class="resultado__texto">
+          <p class="resultado__confianza" id="confianza">Aún no hay predicción</p>
+          <p class="resultado__meta" id="meta"></p>
+        </div>
+      </div>
+      <ol class="barras" id="barras" aria-label="Probabilidad por dígito"></ol>
+      <p class="error" id="error" role="alert" hidden></p>
+    </section>
+
+    <section class="tarjeta tarjeta--ancha">
+      <div class="tarjeta__cabecera">
+        <h2>3 · Últimas predicciones registradas <code id="archivo-txt">predicciones.txt</code></h2>
+        <button id="btn-refrescar" class="boton boton--pequeno" type="button">Actualizar</button>
+      </div>
+      <p class="nota">Cada llamada al endpoint agrega una línea a este archivo de texto en el bucket, para monitoreo y análisis futuros.</p>
+      <pre class="registro" id="registro">Cargando…</pre>
+    </section>
+  </main>
+
+  <footer class="pie">
+    <a href="/docs">API (Swagger)</a> · <a href="/info">/info</a> · <a href="/predicciones">/predicciones</a>
+    <span class="pie__autores">Proyecto final MLOps · Universidad Icesi · Sánchez y Cortés</span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
