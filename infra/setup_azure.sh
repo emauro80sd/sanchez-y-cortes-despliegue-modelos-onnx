@@ -2,8 +2,8 @@
 # =============================================================================
 # Infraestructura en Azure para el despliegue automático (se corre UNA vez).
 #
-#   az login
-#   bash infra/setup_azure.sh
+#   az login && gh auth login        # Azure CLI y GitHub CLI con sesión iniciada
+#   bash infra/setup_azure.sh        # el repositorio de GitHub debe existir ya
 #
 # Crea, si no existen, dentro del grupo de recursos rg-mlops-onnx:
 #   * Cuenta de almacenamiento + contenedor «mlops» (el «bucket»): registro de modelos,
@@ -104,16 +104,23 @@ asignar_rol "$DEPLOYER_PRINCIPAL" "AcrPush" "$ACR_ID"
 asignar_rol "$DEPLOYER_PRINCIPAL" "Storage Blob Data Contributor" "$ALMACENAMIENTO_ID"
 
 echo "==> 7/7 Credenciales federadas OIDC (GitHub Actions → Azure sin secretos)"
+# GitHub firma el token con identificadores inmutables del dueño y del repositorio:
+#   repo:<dueño>@<id del dueño>/<repo>@<id del repo>:<contexto>
+# (el repositorio ya debe existir en GitHub; los ids se leen con la CLI gh)
+read -r ID_DUENO ID_REPO < <(gh api "repos/${GITHUB_REPO}" --jq '"\(.owner.id) \(.id)"')
+PREFIJO_SUJETO="repo:${GITHUB_REPO%%/*}@${ID_DUENO}/${GITHUB_REPO#*/}@${ID_REPO}"
 for par in "rama-dev:ref:refs/heads/dev" "rama-prod:ref:refs/heads/prod" "pull-request:pull_request" \
            "entorno-dev:environment:dev" "entorno-prod:environment:prod"; do
   nombre="${par%%:*}"
-  sujeto="repo:${GITHUB_REPO}:${par#*:}"
-  if ! az identity federated-credential show --name "$nombre" --identity-name "$ID_DEPLOYER" \
+  sujeto="${PREFIJO_SUJETO}:${par#*:}"
+  accion=create
+  if az identity federated-credential show --name "$nombre" --identity-name "$ID_DEPLOYER" \
        --resource-group "$GRUPO" >/dev/null 2>&1; then
-    az identity federated-credential create --name "$nombre" --identity-name "$ID_DEPLOYER" \
-      --resource-group "$GRUPO" --issuer "https://token.actions.githubusercontent.com" \
-      --subject "$sujeto" --audiences "api://AzureADTokenExchange" -o none
+    accion=update
   fi
+  az identity federated-credential "$accion" --name "$nombre" --identity-name "$ID_DEPLOYER" \
+    --resource-group "$GRUPO" --issuer "https://token.actions.githubusercontent.com" \
+    --subject "$sujeto" --audiences "api://AzureADTokenExchange" -o none
   echo "    ${sujeto}"
 done
 
