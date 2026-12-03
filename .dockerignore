@@ -1,0 +1,7 @@
+# Solo entran a la imagen: requirements.txt, app/ y el modelo descargado del bucket
+*
+!requirements.txt
+!app/
+!artefactos/model.onnx
+!artefactos/metadata.json
+**/__pycache__
