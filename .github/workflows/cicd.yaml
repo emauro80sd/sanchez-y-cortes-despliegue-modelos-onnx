@@ -1,0 +1,302 @@
+# =============================================================================
+# CI/CD: despliegue automático del modelo ONNX en Azure Container Apps
+#
+#   push a dev  → test → build → deploy → promote  → endpoint mnist-dev
+#   push a prod → test → build → deploy → promote  → endpoint mnist-prod
+#   PR hacia prod → solo test (verificación obligatoria antes del merge)
+#
+# El modelo (.onnx) y los datos de prueba NO están en el repositorio: se descargan
+# de Azure Blob Storage según la referencia de config/modelo.env.
+# =============================================================================
+name: CI/CD del modelo ONNX
+
+on:
+  push:
+    branches: [dev, prod]
+  pull_request:
+    branches: [prod]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # token OIDC para entrar a Azure sin secretos
+
+concurrency:
+  group: cicd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.14"
+  # La rama decide el entorno: prod → prod; dev (y los PR) → dev
+  ENTORNO: ${{ github.ref_name == 'prod' && 'prod' || 'dev' }}
+  SERVICIO: mnist-${{ github.ref_name == 'prod' && 'prod' || 'dev' }}
+  GRUPO: ${{ vars.AZURE_RESOURCE_GROUP }}
+  ACR: ${{ vars.ACR_NAME }}
+  IMAGEN: ${{ vars.ACR_NAME }}.azurecr.io/mnist-app
+
+jobs:
+  # ---------------------------------------------------------------------------
+  test:
+    name: "test: pruebas del modelo"
+    runs-on: ubuntu-latest
+    outputs:
+      model_version: ${{ steps.artefactos.outputs.model_version }}
+      model_sha256: ${{ steps.artefactos.outputs.model_sha256 }}
+    steps:
+      - name: Obtener el código
+        uses: actions/checkout@v7
+
+      - name: Verificar que el repositorio no contiene modelos ni datos
+        run: |
+          if git ls-files | grep -E '\.(onnx|npz)$'; then
+            echo "::error::El repositorio no debe contener modelos (.onnx) ni datos (.npz): deben vivir en Blob Storage"
+            exit 1
+          fi
+          echo "OK: el repositorio solo tiene la referencia al modelo (config/modelo.env)"
+
+      - name: Leer la referencia al modelo (config/modelo.env)
+        run: grep -E '^[A-Z_]+=' config/modelo.env | tee -a "$GITHUB_ENV"
+
+      - name: Instalar Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Instalar dependencias
+        run: pip install -r requirements-dev.txt
+
+      - name: Iniciar sesión en Azure (OIDC, sin secretos)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Descargar de Blob Storage el modelo, los datos de prueba y la línea base
+        id: artefactos
+        run: python -m scripts.descargar_artefactos
+
+      - name: Pruebas unitarias (modelo, métricas, preprocesamiento y API)
+        run: pytest -v
+
+      - name: Resumen de métricas
+        if: always()
+        run: python -m scripts.resumen_metricas >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Guardar reportes de las pruebas
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reportes-pruebas
+          path: reportes/
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  build:
+    name: "build: imagen Docker"
+    needs: test
+    if: github.event_name != 'pull_request' && (github.ref_name == 'dev' || github.ref_name == 'prod')
+    runs-on: ubuntu-latest
+    outputs:
+      imagen: ${{ steps.construir.outputs.imagen }}
+    steps:
+      - name: Obtener el código
+        uses: actions/checkout@v7
+
+      - name: Leer la referencia al modelo (config/modelo.env)
+        run: grep -E '^[A-Z_]+=' config/modelo.env >> "$GITHUB_ENV"
+
+      - name: Instalar Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+
+      - name: Iniciar sesión en Azure (OIDC, sin secretos)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Descargar el modelo de Blob Storage (el mismo que pasó las pruebas)
+        run: python -m scripts.descargar_artefactos --solo-modelo --sha256-esperado "${{ needs.test.outputs.model_sha256 }}"
+
+      - name: Construir la imagen con el modelo
+        id: construir
+        run: |
+          ETIQUETA="${ENTORNO}-${MODEL_VERSION}-${GITHUB_SHA::7}"
+          docker build \
+            --build-arg MODEL_VERSION="${MODEL_VERSION}" \
+            --build-arg GIT_SHA="${GITHUB_SHA}" \
+            -t "${IMAGEN}:${ETIQUETA}" -t "${IMAGEN}:${ENTORNO}-latest" .
+          echo "imagen=${IMAGEN}:${ETIQUETA}" >> "$GITHUB_OUTPUT"
+
+      - name: Probar el contenedor antes de publicarlo
+        run: |
+          docker run -d --name candidato -p 8080:8080 -e ENTORNO="${ENTORNO}" "${{ steps.construir.outputs.imagen }}"
+          python -m scripts.prueba_humo --url http://localhost:8080 --entorno "${ENTORNO}" \
+            --version-esperada "${MODEL_VERSION}" --sin-datos
+          docker rm -f candidato
+
+      - name: Publicar la imagen en Azure Container Registry
+        run: |
+          az acr login --name "${ACR}"
+          docker push --all-tags "${IMAGEN}"
+
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: "deploy: revisión candidata en Container Apps"
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    outputs:
+      url_candidata: ${{ steps.desplegar.outputs.url_candidata }}
+      revision: ${{ steps.desplegar.outputs.revision }}
+    steps:
+      - name: Iniciar sesión en Azure (OIDC, sin secretos)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Desplegar la nueva revisión sin enviarle tráfico todavía
+        id: desplegar
+        env:
+          IMAGEN_NUEVA: ${{ needs.build.outputs.imagen }}
+        run: |
+          az extension add --name containerapp --upgrade --yes --only-show-errors
+          # Azure a veces responde con errores transitorios: las consultas se reintentan
+          reintentar() { local n; for n in 1 2 3 4 5; do "$@" && return 0; echo "Reintento ${n}: $1 $2 $3" >&2; sleep $((n * 10)); done; return 1; }
+          SUFIJO="r${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}"
+          REVISION="${SERVICIO}--${SUFIJO}"
+          VARIABLES=(
+            "ENTORNO=${ENTORNO}"
+            "ALMACENAMIENTO_URL=${{ vars.ALMACENAMIENTO_URL }}"
+            "AZURE_CLIENT_ID=${{ vars.RUNTIME_CLIENT_ID }}"
+          )
+          # Si la consulta falla, el paso falla: nunca se recrea una app que ya existe
+          EXISTE=$(reintentar az containerapp list --resource-group "${GRUPO}" \
+            --query "[?name=='${SERVICIO}'].name" -o tsv)
+          if [ -n "${EXISTE}" ]; then
+            # La app tiene el tráfico fijado en la revisión actual: la nueva nace con 0 %
+            az containerapp update --name "${SERVICIO}" --resource-group "${GRUPO}" \
+              --image "${IMAGEN_NUEVA}" --revision-suffix "${SUFIJO}" \
+              --set-env-vars "${VARIABLES[@]}" -o none
+          else
+            echo "Primer despliegue: se crea la app ${SERVICIO}"
+            az containerapp create --name "${SERVICIO}" --resource-group "${GRUPO}" \
+              --environment "${{ vars.ACA_ENVIRONMENT }}" --image "${IMAGEN_NUEVA}" \
+              --revision-suffix "${SUFIJO}" --revisions-mode multiple \
+              --user-assigned "${{ vars.RUNTIME_IDENTITY_ID }}" \
+              --registry-server "${ACR}.azurecr.io" --registry-identity "${{ vars.RUNTIME_IDENTITY_ID }}" \
+              --ingress external --target-port 8080 \
+              --cpu 0.5 --memory 1.0Gi --min-replicas 0 --max-replicas 2 \
+              --env-vars "${VARIABLES[@]}" -o none
+          fi
+          reintentar az containerapp revision label add --name "${SERVICIO}" --resource-group "${GRUPO}" \
+            --label candidata --revision "${REVISION}" --no-prompt -o none
+          DOMINIO=$(reintentar az containerapp env show --name "${{ vars.ACA_ENVIRONMENT }}" --resource-group "${GRUPO}" \
+            --query properties.defaultDomain -o tsv)
+          az containerapp ingress traffic show --name "${SERVICIO}" --resource-group "${GRUPO}" -o table || true
+          echo "revision=${REVISION}" >> "$GITHUB_OUTPUT"
+          echo "url_candidata=https://${SERVICIO}---candidata.${DOMINIO}" >> "$GITHUB_OUTPUT"
+          echo "Revisión candidata ${REVISION}: https://${SERVICIO}---candidata.${DOMINIO}"
+
+  # ---------------------------------------------------------------------------
+  promote:
+    name: "promote: prueba de humo y 100 % del tráfico"
+    needs: [test, build, deploy]
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ github.ref_name }}
+      url: ${{ steps.promover.outputs.url }}
+    steps:
+      - name: Obtener el código
+        uses: actions/checkout@v7
+
+      - name: Leer la referencia al modelo (config/modelo.env)
+        run: grep -E '^[A-Z_]+=' config/modelo.env >> "$GITHUB_ENV"
+
+      - name: Instalar Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+
+      - name: Iniciar sesión en Azure (OIDC, sin secretos)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Descargar los datos de prueba de Blob Storage
+        run: python -m scripts.descargar_artefactos --solo-datos
+
+      - name: Prueba de humo sobre la revisión candidata
+        run: |
+          python -m scripts.prueba_humo --url "${{ needs.deploy.outputs.url_candidata }}" \
+            --entorno "${ENTORNO}" --version-esperada "${{ needs.test.outputs.model_version }}"
+
+      - name: Enviar el 100 % del tráfico a la nueva revisión
+        id: promover
+        env:
+          REVISION: ${{ needs.deploy.outputs.revision }}
+        run: |
+          az extension add --name containerapp --upgrade --yes --only-show-errors
+          reintentar() { local n; for n in 1 2 3 4 5; do "$@" && return 0; echo "Reintento ${n}: $1 $2 $3" >&2; sleep $((n * 10)); done; return 1; }
+          TRAFICO=$(reintentar az containerapp ingress traffic show --name "${SERVICIO}" --resource-group "${GRUPO}" -o json)
+          # La revisión nueva recibe el 100 %; la que atendía hasta ahora queda en 0 %
+          PESOS=("${REVISION}=100")
+          for anterior in $(jq -r --arg nueva "${REVISION}" \
+                              '.[] | select(.weight > 0 and .revisionName != null and .revisionName != $nueva) | .revisionName' <<< "${TRAFICO}"); do
+            PESOS+=("${anterior}=0")
+          done
+          if jq -e 'any(.[]; .latestRevision == true)' <<< "${TRAFICO}" >/dev/null; then
+            PESOS+=("latest=0") # fija el tráfico en la revisión, no en «la más reciente»
+          fi
+          echo "Pesos: ${PESOS[*]}"
+          reintentar az containerapp ingress traffic set --name "${SERVICIO}" --resource-group "${GRUPO}" \
+            --revision-weight "${PESOS[@]}" -o none
+          reintentar az containerapp ingress traffic show --name "${SERVICIO}" --resource-group "${GRUPO}" -o table
+          FQDN=$(reintentar az containerapp show --name "${SERVICIO}" --resource-group "${GRUPO}" \
+            --query properties.configuration.ingress.fqdn -o tsv)
+          echo "url=https://${FQDN}" >> "$GITHUB_OUTPUT"
+
+      - name: Traer las métricas de la etapa test
+        uses: actions/download-artifact@v8
+        with:
+          name: reportes-pruebas
+          path: reportes
+
+      - name: Registrar el despliegue en Blob Storage
+        run: |
+          python -m scripts.registrar_despliegue --entorno "${ENTORNO}" \
+            --url "${{ steps.promover.outputs.url }}" \
+            --imagen "${{ needs.build.outputs.imagen }}" \
+            --revision "${{ needs.deploy.outputs.revision }}"
+
+      - name: Resumen del despliegue
+        run: |
+          {
+            echo "### 🚀 Modelo \`mnist:${{ needs.test.outputs.model_version }}\` desplegado en **${ENTORNO}**"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Endpoint | ${{ steps.promover.outputs.url }} |"
+            echo "| Container App | \`${SERVICIO}\` |"
+            echo "| Revisión | \`${{ needs.deploy.outputs.revision }}\` |"
+            echo "| Imagen | \`${{ needs.build.outputs.imagen }}\` |"
+            echo "| Predicciones | \`${{ vars.ALMACENAMIENTO_URL }}/predicciones/predicciones_${ENTORNO}.txt\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
