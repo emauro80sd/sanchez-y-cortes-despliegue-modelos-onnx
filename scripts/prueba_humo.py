@@ -13,7 +13,6 @@ import argparse
 import json
 import sys
 import time
-import urllib.error
 import urllib.request
 
 import numpy as np
@@ -28,7 +27,7 @@ def pedir(url: str, datos: dict | None = None, intentos: int = 1) -> tuple[int, 
         try:
             with urllib.request.urlopen(solicitud, timeout=30) as respuesta:
                 return respuesta.status, respuesta.read().decode("utf-8")
-        except (urllib.error.URLError, TimeoutError) as error:
+        except OSError as error:  # URLError, conexión rechazada o reiniciada, tiempo agotado
             if intento == intentos:
                 raise
             print(f"  intento {intento}: {error}; reintentando…")
